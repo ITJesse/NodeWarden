@@ -517,7 +517,8 @@ export async function handleGetProfile(request: Request, env: Env, userId: strin
   const storage = new StorageService(env.DB);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
-  return jsonResponse(buildProfileResponse(user, env));
+  const hasTwoFactorPasskey = await storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor') > 0;
+  return jsonResponse(buildProfileResponse(user, hasTwoFactorPasskey));
 }
 
 // PUT /api/accounts/profile
@@ -556,7 +557,8 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
     },
   });
 
-  return jsonResponse(buildProfileResponse(user, env));
+  const hasTwoFactorPasskey = await storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor') > 0;
+  return jsonResponse(buildProfileResponse(user, hasTwoFactorPasskey));
 }
 
 // PUT/POST /api/accounts/verify-devices
@@ -682,21 +684,33 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
 // Records the id of the user's current user key for accounts created before
 // clients reported it. Only the id leaves the client, never key material.
 export async function handleSetUserKeyId(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
-  const user = await storage.getUserById(userId);
-  if (!user) return errorResponse('User not found', 404);
-
-  let body: { userKeyId?: unknown };
+  let body: unknown;
   try {
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
   }
-  if (!isKeyId(body?.userKeyId)) {
+  if (!isRecord(body)) {
+    return errorResponse('Request body must be a JSON object', 400);
+  }
+  const userKeyId = body.userKeyId ?? body.UserKeyId;
+  if (!isKeyId(userKeyId)) {
     return errorResponse('UserKeyId is not a valid key id.', 400);
   }
 
-  if (!(await storage.setUserKeyIdIfUnset(user.id, body.userKeyId))) {
+  const storage = new StorageService(env.DB);
+  const user = await storage.getUserById(userId);
+  if (!user) return errorResponse('User not found', 404);
+  if (user.userKeyId === userKeyId) return new Response(null, { status: 200 });
+  if (user.userKeyId) {
+    return errorResponse('User key id is already set.', 400);
+  }
+
+  if (!(await storage.setUserKeyIdIfUnset(user.id, userKeyId))) {
+    // Another client may have recorded the same id after our initial read.
+    const currentUser = await storage.getUserById(userId);
+    if (!currentUser) return errorResponse('User not found', 404);
+    if (currentUser.userKeyId === userKeyId) return new Response(null, { status: 200 });
     return errorResponse('User key id is already set.', 400);
   }
   // The key id is part of the sync response; move the revision so cached
@@ -709,7 +723,7 @@ export async function handleSetUserKeyId(request: Request, env: Env, userId: str
     level: 'info',
     targetType: 'user',
     targetId: user.id,
-    metadata: { userKeyId: body.userKeyId, ...auditRequestMetadata(request) },
+    metadata: { userKeyId, ...auditRequestMetadata(request) },
   });
 
   return new Response(null, { status: 200 });
@@ -1664,6 +1678,7 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
+  await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
   AuthService.invalidateUserCache(user.id);
   await rateLimit.clearLoginAttempts(recoverLimitKey);
   await safeWriteAuditEvent(env, {

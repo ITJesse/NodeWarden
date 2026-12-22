@@ -49,6 +49,7 @@ async function fixture(ctx: TestContext, kdfIterations = 100_000) {
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => {});
   ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
+  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
   ctx.mock.method(StorageService.prototype, 'getAllCiphers', async () => []);
   ctx.mock.method(StorageService.prototype, 'getAllFolders', async () => []);
   ctx.mock.method(StorageService.prototype, 'getAllSends', async () => []);
@@ -114,6 +115,11 @@ test('user key id backfill is recorded once and reported by sync', async (ctx) =
   // The revision moves so a cached sync without the key id is not reused.
   const after: any = await (await f.route('/api/sync', 'GET')).json();
   assert.equal(after.UserDecryption.UserKeyId, keyId);
+
+  // Re-submitting the same key id (e.g. concurrent backfill across clients) is idempotent.
+  const sameId = await f.route('/api/accounts/key-management/user-key-id', 'POST', { UserKeyId: keyId });
+  assert.equal(sameId.status, 200);
+  assert.equal(f.userRow().user_key_id, keyId);
 
   const repeated = await f.route('/api/accounts/key-management/user-key-id', 'POST', { userKeyId: otherKeyId });
   assert.equal(repeated.status, 400);
